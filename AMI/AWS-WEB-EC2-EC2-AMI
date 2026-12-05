@@ -1,0 +1,211 @@
+EC2内で作業を実施しAMIの型を作成する
+「<>」で囲まれた部分はRDSやSecretsManagerで登録した情報に書き換える(例：<ユーザ名>, <ユーザ名のパスワード> = user, password)
+
+## 情報置き換え
+<RDS作成時に設定したマスターユーザー名>
+<SecretsManager作成時に設定した特定DB限定ユーザー名>
+<SecretsManager作成時に設定した特定DB限定ユーザー名のパスワード>
+
+ここから↓がEC2内での作業
+
+## ロケールの変更
+localectl status
+sudo localectl set-locale LANG=ja_JP.UTF-8
+source /etc/locale.conf
+localectl status
+
+## タイムゾーンの変更
+timedatectl
+sudo timedatectl set-timezone Asia/Tokyo
+timedatectl
+
+## yumのアップデート
+sudo yum -y update
+
+## Apacheのインストールおよび起動
+sudo yum -y install httpd
+sudo systemctl enable httpd
+sudo systemctl start httpd
+
+## PHPのインストール
+sudo yum -y install php8.4
+
+## Apache設定ファイルの修正
+vi /etc/httpd/conf/httpd.conf
+
+---
+
+### 一番上に記載
+RemoteIPHeader X-Forwarded-For
+
+### 修正箇所1("DirectoryIndex"で検索する)
+<IfModule dir_module>
+    DirectoryIndex index.php index.html
+</IfModule>
+
+### 修正箇所2("ServerName"で検索する)
+ServerName aws-web-ec2-kooki159.click
+
+---
+
+httpd -t
+sudo systemctl reload httpd
+
+## RDS(mysql)へ接続するためのパッケージインストール
+sudo yum -y install https://dev.mysql.com/get/mysql84-community-release-el9-1.noarch.rpm
+sudo yum -y install mysql php-mysqlnd
+
+## AWS CLIでSecretsManagerから認証情報取得(RDS作成時に設定したマスターユーザーの認証情報取得)
+secret=$(aws secretsmanager get-secret-value --secret-id aws-web-ec2-rds-<RDS作成時に設定したマスターユーザー名>-secrets | jq .SecretString | jq fromjson)
+user=$(echo $secret | jq -r .username)
+password=$(echo $secret | jq -r .password)
+endpoint=$(echo $secret | jq -r .host)
+
+## RDSへマスターユーザーで接続し特定DB限定ユーザー作成と作成ユーザのDB許可設定
+mysql -h $endpoint -u $user -p$password
+CREATE USER '<SecretsManager作成時に設定した特定DB限定ユーザー名>' IDENTIFIED BY '<SecretsManager作成時に設定した特定DB限定ユーザー名のパスワード>';
+GRANT ALL PRIVILEGES ON simple_blog.* TO '<SecretsManager作成時に設定した特定DB限定ユーザー名>'@'%' WITH GRANT OPTION;
+exit;
+
+## AWS CLIでSecretsManagerから認証情報取得(SecretsManager作成時に設定した特定DB限定ユーザーの認証情報取得)
+secret=$(aws secretsmanager get-secret-value --secret-id aws-web-ec2-rds-<SecretsManager作成時に設定した特定DB限定ユーザー名>-secrets | jq .SecretString | jq fromjson)
+user=$(echo $secret | jq -r .username)
+password=$(echo $secret | jq -r .password)
+endpoint=$(echo $secret | jq -r .host)
+
+## RDSへ特定DB限定ユーザーで接続しsimple_blogデータベースとpostsテーブルの作成
+mysql -h $endpoint -u $user -p$password
+
+create database simple_blog;
+use simple_blog;
+create table posts (id int not null primary key, title varchar(100), detail varchar(1000), image varchar(1000));
+
+insert into posts values (1, "1位：イルカ", "愛らしい姿や大迫力のイルカショーが定番人気", "img1_s3.jpg");
+insert into posts values (2, "2位：パンダ", "国内の飼育園館が限られるなかでも根強い人気", "img2_s3.jpg");
+insert into posts values (3, "3位：ペンギン", "よちよち歩きや水中の俊敏な泳ぎが魅力", "img3_s3.jpg");
+insert into posts values (4, "4位：カピバラ", "のんびりとした癒やし系の姿が人気", "img4_s3.jpg");
+insert into posts values (5, "5位：カワウソ", "愛嬌のある仕草や活発な動きが好評", "img5_s3.jpg");
+
+exit;
+
+## PHPのAWS SDKインストール(PHPでSecretsManagerへ認証情報取得を行うため)
+php -r "copy('https://getcomposer.org/installer', 'composer-setup.php');"
+php -r "if (hash_file('sha384', 'composer-setup.php') === 'c8b085408188070d5f52bcfe4ecfbee5f727afa458b2573b8eaaf77b3419b0bf2768dc67c86944da1544f06fa544fd47') { echo 'Installer verified'.PHP_EOL; } else { echo 'Installer corrupt'.PHP_EOL; unlink('composer-setup.php'); exit(1); }"
+php composer-setup.php
+php -r "unlink('composer-setup.php');"
+sudo mv composer.phar /usr/local/bin/composer
+
+cd /var/www/html/
+composer require aws/aws-sdk-php
+
+## image.phpの作成(AWS SDKでS3へ接続 画像を取得)
+vi /var/www/html/image.php
+
+---
+
+<?php
+  require 'vendor/autoload.php';
+  use Aws\S3\S3Client;
+
+  $s3 = new S3Client([
+    'version' => 'latest',
+    'region'  => 'ap-northeast-1'
+  ]);
+
+  $key = $_GET['key'];
+
+  $result = $s3->getObject([
+    'Bucket' => 's3-image-kooki159',
+    'Key'    => $key
+  ]);
+
+  header('Content-Type: ' . $result['ContentType']);
+
+  echo $result['Body'];
+?>
+
+---
+
+
+## index.phpの作成(AWS SDKでSecretsManagerへ接続しRDSログイン情報取得、RDSから取得したデータをもとにWebページ表示 ※画像はRDSから取得したデータをimage.phpに読み込ませ取得)
+vi /var/www/html/index.php
+
+---
+
+<!DOCTYPE html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8">
+    <title>Simple Blog</title>
+    <link rel="stylesheet" href="https://stackpath.bootstrapcdn.com/bootstrap/4.1.1/css/bootstrap.min.css" integrity="sha384-WskhaSGFgHYWDcbwN70/dfYBj47jz9qbsMId/iRN3ewGhXQFZCSftd1LZCfmhktB" crossorigin="anonymous">
+  </head>
+  <body>
+    <?php
+      require 'vendor/autoload.php';
+
+      use Aws\SecretsManager\SecretsManagerClient;
+
+      $client = new SecretsManagerClient([
+        'version' => 'latest',
+        'region' => 'ap-northeast-1'
+      ]);
+
+      try {
+        $result = $client->getSecretValue(['SecretId' => 'aws-web-ec2-rds-<SecretsManager作成時に設定した特定DB限定ユーザー名>-secrets']);
+      } 
+      catch (Exception $e) {
+        throw $e;
+      }
+
+      $secret = json_decode($result['SecretString'],true);
+      $host = $secret['host'];
+      $username= $secret['username'];
+      $password = $secret['password'];
+
+      try {
+        $dbh = new PDO("mysql:host=$host;dbname=simple_blog", $username, $password);
+
+        $sth = $dbh->prepare("SELECT * from posts");
+        $sth->execute();
+        $posts = $sth->fetchAll();
+
+        $dbh = null;
+      } catch (PDOException $e) {
+        print "エラー!: " . $e->getMessage() . "<br/>";
+        die();
+      }
+    ?>
+
+    <h2 class="text-center mt-3 mb-5">動物園・水族館の好きな動物ランキング Top5</h2>
+    <div class="container">
+
+      <?php foreach ($posts as $post) : ?>
+      <div class="mb-5 row">
+        <div class="col-sm-2 mb-2">
+          <img src="image.php?key=<?php echo $post["image"]; ?>" class="w-75 rounded-circle">
+        </div>
+        <div class="col-sm-10">
+          <h3><?php echo $post["title"]; ?></h3>
+          <p>
+            <?php echo $post["detail"]; ?>
+          </p>
+        </div>
+      </div>
+      <?php endforeach; ?>
+
+    </div>
+  </body>
+</html>
+
+---
+
+sudo systemctl restart httpd
+sudo systemctl status httpd
+
+## 監視対象ログの権限変更(監視専用ユーザがアクセスできるようにするため)、CloudWatch Agentインストール、SystemsManager PrameterStoreから監視設定取得
+chmod 755 /var/log/httpd
+
+yum -y install amazon-cloudwatch-agent
+/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -s -c ssm:EC2-CloudWatchAgent-Setting
+/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a status
+cat /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.d/ssm_EC2-CloudWatchAgent-Setting
